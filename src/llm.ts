@@ -1,5 +1,8 @@
 import 'dotenv/config';
-import OpenAI from 'openai';
+import {
+  BedrockRuntimeClient,
+  InvokeModelWithResponseStreamCommand,
+} from '@aws-sdk/client-bedrock-runtime';
 
 // Local imports
 import {
@@ -12,14 +15,13 @@ import { log } from './lib/utils/logger';
 import { sendToWebhook } from './lib/utils/webhook';
 import { tools } from './tools/manifest';
 import { executeTool } from './tools/executors';
-import { getLocalTemplateData } from './lib/utils/llm/getTemplateData';
 
 // ========================================
 // LLM Configuration
 // ========================================
 
 export class LLMService {
-  private openai: OpenAI;
+  private client: BedrockRuntimeClient;
   private model: string;
   private store: Store = { context: {}, msgs: [] };
   private emitter = new TypedEventEmitter<LLMEvents>();
@@ -35,23 +37,34 @@ export class LLMService {
   ) {
     this.customerNumber = customerNumber;
     this.templateData = templateData;
-    this.openai = new OpenAI({
-      apiKey: process.env.OPENAI_API_KEY,
+    this.client = new BedrockRuntimeClient({
+      region: process.env.AWS_REGION || 'us-east-1',
+      ...(process.env.AWS_ACCESS_KEY_ID
+        ? {
+            credentials: {
+              accessKeyId: process.env.AWS_ACCESS_KEY_ID,
+              secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY!,
+              ...(process.env.AWS_SESSION_TOKEN
+                ? { sessionToken: process.env.AWS_SESSION_TOKEN }
+                : {}),
+            },
+          }
+        : {}),
     });
-    this.model = process.env.OPENAI_MODEL || 'gpt-4.1';
+    this.model =
+      process.env.ANTHROPIC_MODEL ||
+      'anthropic.claude-sonnet-4-5-20251001-v1:0';
   }
 
   public async setCallContext(from: string, to: string, direction: string, callSid: string) {
-    // Add call context like ramp-agent does
     const callerPhoneNumber = direction.includes('outbound') ? to : from;
     const twilioNumber = direction.includes('outbound') ? from : to;
-    
-    // Store the Twilio number in templateData for tools to use
+
     if (this.templateData) {
       this.templateData.toolData = this.templateData.toolData || {};
       this.templateData.toolData.twilioNumber = twilioNumber;
     }
-    
+
     this.addMessage({
       role: 'system',
       content: `The customer's phone number is ${callerPhoneNumber} and the Twilio number you are calling from is ${twilioNumber}. Your call SID is ${callSid}. This is a ${direction} call.`,
@@ -68,18 +81,17 @@ export class LLMService {
       },
       this.templateData?.webhookUrl
     ).catch((err: Error) => console.error('Failed to send to webhook:', err));
-    
+
     this.addMessage({
       role: 'system',
       content: `The customer's phone number is ${this.customerNumber}.`,
     });
 
-    // Add instructions from local file
     if (this.templateData?.instructions) {
       console.log('📝 Adding instructions to LLM memory:');
       console.log('- Instructions length:', this.templateData.instructions.length, 'characters');
       console.log('- Instructions preview:', this.templateData.instructions.substring(0, 200) + '...');
-      
+
       this.addMessage({
         role: 'system',
         content: this.templateData.instructions,
@@ -88,12 +100,11 @@ export class LLMService {
       console.log('❌ No instructions found in templateData');
     }
 
-    // Add context from local file
     if (this.templateData?.context) {
       console.log('📋 Adding context to LLM memory:');
       console.log('- Context length:', this.templateData.context.length, 'characters');
       console.log('- Context preview:', this.templateData.context.substring(0, 200) + '...');
-      
+
       this.addMessage({
         role: 'system',
         content: this.templateData.context,
@@ -167,28 +178,52 @@ export class LLMService {
     this.currentResponseId = responseId;
 
     try {
-      const stream = await this.openai.chat.completions.create(
-        {
-          model: this.model,
-          messages: this.store.msgs,
-          stream: true,
-          temperature: 0.1,
-          tools: Object.entries(tools).map(([_key, tool]) => {
-            return tool.manifest;
-          }),
-        },
-        this.currentRequest ? { signal: this.currentRequest.signal } : undefined
-      );
+      // Bedrock takes system messages separately from conversation messages
+      const systemContent = this.store.msgs
+        .filter(m => m.role === 'system')
+        .map(m => m.content)
+        .join('\n\n');
+
+      const conversationMsgs = this.store.msgs
+        .filter(m => m.role !== 'system')
+        .map(m => ({ role: m.role as 'user' | 'assistant', content: m.content }));
+
+      // Bedrock requires at least one message starting with 'user'
+      const messages =
+        conversationMsgs.length > 0
+          ? conversationMsgs
+          : [{ role: 'user' as const, content: 'Hello' }];
+
+      const requestBody = {
+        anthropic_version: 'bedrock-2023-05-31',
+        max_tokens: 4096,
+        system: systemContent,
+        messages,
+        tools: Object.values(tools).map(t => t.manifest),
+        temperature: 0.1,
+      };
+
+      const command = new InvokeModelWithResponseStreamCommand({
+        modelId: this.model,
+        contentType: 'application/json',
+        accept: 'application/json',
+        body: JSON.stringify(requestBody),
+      });
+
+      const response = await this.client.send(command, {
+        abortSignal: this.currentRequest.signal,
+      });
 
       let fullText = '';
       let currentChunk = '';
-      let toolCallInProgress = false;
-      let toolCallBuffer = '';
       let currentToolName = '';
+      let toolCallBuffer = '';
+      let inToolUse = false;
+      let toolCallInProgress = false;
 
-      for await (const chunk of stream) {
+      for await (const event of response.body!) {
         // Check if this request was cancelled
-        if (this.currentRequest && this.currentRequest.signal.aborted) {
+        if (this.currentRequest?.signal.aborted) {
           log.info({
             label: 'llm',
             phone: this.customerNumber,
@@ -197,35 +232,57 @@ export class LLMService {
           return;
         }
 
-        const content = chunk.choices[0]?.delta?.content || '';
-        const toolCalls = chunk.choices[0]?.delta?.tool_calls;
+        if (!event.chunk?.bytes) continue;
 
-        if (toolCalls) {
-          toolCallInProgress = true;
+        const decoded = JSON.parse(new TextDecoder().decode(event.chunk.bytes));
 
-          // Buffer tool call data
-          if (toolCalls[0]?.function?.name) {
-            currentToolName = toolCalls[0].function.name;
+        if (decoded.type === 'content_block_start') {
+          if (decoded.content_block?.type === 'tool_use') {
+            inToolUse = true;
+            toolCallInProgress = true;
+            currentToolName = decoded.content_block.name;
+            toolCallBuffer = '';
           }
-          if (toolCalls[0]?.function?.arguments) {
-            toolCallBuffer += toolCalls[0].function.arguments;
-          }
+        } else if (decoded.type === 'content_block_delta') {
+          if (decoded.delta?.type === 'text_delta') {
+            const content = decoded.delta.text || '';
+            currentChunk += content;
+            fullText += content;
 
-          // Try to parse the buffered arguments
+            if (
+              currentChunk.length >= 10 ||
+              content.includes('.') ||
+              content.includes('?')
+            ) {
+              if (this.currentResponseId === responseId) {
+                this.emit('text', currentChunk, false);
+              } else {
+                log.info({
+                  label: 'llm',
+                  phone: this.customerNumber,
+                  message: `Ignoring text chunk from cancelled response: ${responseId}`,
+                });
+              }
+              currentChunk = '';
+            }
+          } else if (decoded.delta?.type === 'input_json_delta') {
+            toolCallBuffer += decoded.delta.partial_json || '';
+          }
+        } else if (decoded.type === 'content_block_stop' && inToolUse) {
+          inToolUse = false;
+
           try {
             const args = JSON.parse(toolCallBuffer);
-            
-            // Log tool call
+
             log.tool_call({
               phone: this.customerNumber,
               message: currentToolName,
               data: {
                 toolName: currentToolName,
-                args: JSON.parse(toolCallBuffer),
+                args,
               },
             });
 
-            // Send tool execution to webhook
             await sendToWebhook(
               {
                 sender: 'system:tool',
@@ -234,7 +291,7 @@ export class LLMService {
                 phoneNumber: this.customerNumber,
               },
               this.templateData?.webhookUrl
-            ).catch((err) =>
+            ).catch(err =>
               log.error({
                 label: 'webhook',
                 phone: this.customerNumber,
@@ -249,13 +306,10 @@ export class LLMService {
               toolData: this.templateData?.toolData || {},
               webhookUrl: this.templateData?.webhookUrl,
             });
-            
-            // Log tool result
+
             log.tool_result({
               phone: this.customerNumber,
-              message: `${currentToolName} - ${
-                result.success ? 'success' : 'failed'
-              }`,
+              message: `${currentToolName} - ${result.success ? 'success' : 'failed'}`,
               data: {
                 toolName: currentToolName,
                 success: result.success,
@@ -263,20 +317,17 @@ export class LLMService {
               },
             });
 
-            // Send tool result to webhook
             await sendToWebhook(
               {
                 sender: 'system:tool',
                 type: 'string',
                 message: result.success
-                  ? `Tool ${currentToolName} succeeded: ${JSON.stringify(
-                      result.data
-                    )}`
+                  ? `Tool ${currentToolName} succeeded: ${JSON.stringify(result.data)}`
                   : `Tool ${currentToolName} failed: ${result.error}`,
                 phoneNumber: this.customerNumber,
               },
               this.templateData?.webhookUrl
-            ).catch((err) =>
+            ).catch(err =>
               log.error({
                 label: 'webhook',
                 phone: this.customerNumber,
@@ -288,9 +339,7 @@ export class LLMService {
             if (result.success) {
               this.addMessage({
                 role: 'system',
-                content: `Tool call ${currentToolName} succeeded with data: ${JSON.stringify(
-                  result.data
-                )}`,
+                content: `Tool call ${currentToolName} succeeded with data: ${JSON.stringify(result.data)}`,
               });
 
               // Handle live agent handoff
@@ -316,39 +365,17 @@ export class LLMService {
             currentToolName = '';
             toolCallInProgress = false;
 
-            // Add a prompt to continue the conversation
             this.addMessage({
               role: 'system',
-              content:
-                'Please continue the conversation based on the gathered information.',
+              content: 'Please continue the conversation based on the gathered information.',
             });
           } catch (e) {
-            // JSON parsing failed - continue buffering
-            continue;
-          }
-        }
-
-        if (content) {
-          currentChunk += content;
-          fullText += content;
-
-          // Send chunks of text for TTS - only if this is still the current response
-          if (
-            currentChunk.length >= 10 ||  // Emit every 10 characters (faster)
-            content.includes('.') ||
-            content.includes('?')
-          ) {
-            // Only emit text if this is still the current response
-            if (this.currentResponseId === responseId) {
-              this.emit('text', currentChunk, false);
-            } else {
-              log.info({
-                label: 'llm',
-                phone: this.customerNumber,
-                message: `Ignoring text chunk from cancelled response: ${responseId}`,
-              });
-            }
-            currentChunk = '';
+            log.error({
+              label: 'llm',
+              phone: this.customerNumber,
+              message: 'Failed to parse tool arguments',
+              data: e,
+            });
           }
         }
       }
@@ -393,7 +420,6 @@ export class LLMService {
         return;
       }
 
-      // Only log and handle as conversation error if it's not an abort
       log.error({
         label: 'llm',
         phone: this.customerNumber,
@@ -405,14 +431,11 @@ export class LLMService {
         },
       });
 
-      // Add error message to conversation history
       this.addMessage({
         role: 'assistant',
-        content:
-          'I apologize, but I encountered an error. Could you please try again?',
+        content: 'I apologize, but I encountered an error. Could you please try again?',
       });
 
-      // Clear the current request on error
       this.currentRequest = null;
     }
   };
