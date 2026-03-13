@@ -1,0 +1,12 @@
+[project]
+name = "john-demo-sandbox"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "twilio-agent-connect[server]",
+]
+
+[tool.uv.sources]
+twilio-agent-connect = { git = "https://github.com/twilio/twilio-agent-connect-python.git" }
